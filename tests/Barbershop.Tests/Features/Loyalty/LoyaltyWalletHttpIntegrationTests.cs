@@ -101,6 +101,10 @@ public sealed class LoyaltyWalletHttpIntegrationTests
       Assert.Equal(HttpStatusCode.OK, otherCredit.StatusCode);
     }
 
+    // ADR-0014, lote R: the list carries the same points under the name «availablePoints».
+    var listJson = await client.GetStringAsync("/api/v1/admin/customers?q=Carla Cliente");
+    Assert.Contains("\"availablePoints\":30", listJson, StringComparison.Ordinal);
+
     await SetAdminPermissionAsync(factory, PermissionCodes.LoyaltyPointsAdjust, granted: false);
     using (var denied = await client.PostAsJsonAsync($"/api/v1/admin/customers/{mine.Id}/loyalty/adjustments",
         new LoyaltyAdjustmentRequest("Debit", 5, "Sin permiso", Guid.NewGuid())))

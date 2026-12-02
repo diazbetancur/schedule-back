@@ -179,6 +179,66 @@ public sealed class LoyaltyRedemptionServiceTests : IDisposable
     await Assert.ThrowsAsync<ValidationProblemException>(() => _redemptions.ListAsync(new LoyaltyRedemptionListQuery(From: firstDay, To: firstDay.AddDays(-1))));
   }
 
+  // ── Available points in the customer list (ADR-0014, lote R) ─────────────────────────────────
+
+  [Fact]
+  public async Task TheCustomerList_ShowsTheSameAvailablePointsAsTheWallet_WithoutExpiredOnesNorSubtractingDebt()
+  {
+    var customerId = await CreateLinkedCustomerAsync();
+    await SeedLotAsync(customerId, 1200);
+    await SeedLotAsync(customerId, 50);
+    await SeedLotAsync(customerId, 7, validityDays: 1);
+    await SeedDebtAsync(customerId, 20);
+
+    // Last valid day of the short lot (inclusive), then the day after.
+    Assert.Equal(1257, (await ListedAsync(customerId)).AvailablePoints);
+    _clock.Advance(TimeSpan.FromDays(1));
+
+    Assert.Equal(1250, (await ListedAsync(customerId)).AvailablePoints);
+    Assert.Equal(1250, (await _wallet.GetWalletAsync(customerId)).AvailablePoints);
+  }
+
+  [Fact]
+  public async Task TheCustomerList_DoesNotCountPointsReservedByAPendingRedemption()
+  {
+    var customerId = await CreateLinkedCustomerAsync();
+    await SeedLotAsync(customerId, 50);
+    await RequestAsync((await CreateRewardAsync("Gorra", "Other", null, cost: 35)).Id);
+
+    Assert.Equal(15, (await ListedAsync(customerId)).AvailablePoints);
+  }
+
+  [Fact]
+  public async Task TheCustomerList_ShowsZeroForACustomerWithoutWallet()
+  {
+    var customerId = await CreateLinkedCustomerAsync();
+
+    Assert.Equal(0, (await ListedAsync(customerId)).AvailablePoints);
+  }
+
+  [Fact]
+  public async Task AMergedCustomer_HasNullAvailablePoints_AndTheKeptProfileListsThem()
+  {
+    var targetId = await CreateLinkedCustomerAsync();
+    await SeedLotAsync(targetId, 30);
+    var source = new CustomerProfile("Carla Duplicada", "3007654321", "duplicada@example.com", _admin.Id, DateTime.UtcNow);
+    _dbContext.Customers.Add(source);
+    await _dbContext.SaveChangesAsync();
+    await SeedLotAsync(source.Id, 12);
+    var before = await _customers.GetMergePreviewAsync(targetId, source.Id);
+    Assert.Equal((30, 12), (before.Target.AvailablePoints, before.Source.AvailablePoints));
+
+    await _customers.MergeAsync(_admin.Id, targetId, new CustomerMergeRequest(source.Id, before.PreviewToken));
+    _dbContext.ChangeTracker.Clear();
+
+    // The list never includes merged profiles; the merge preview is where one is still seen as a list item.
+    var listed = Assert.Single((await _customers.SearchAsync(null)).Items);
+    Assert.Equal((targetId, 42), (listed.Id, listed.AvailablePoints));
+    var after = await _customers.GetMergePreviewAsync(targetId, source.Id);
+    Assert.Null(after.Source.AvailablePoints);
+    Assert.Equal(42, after.Target.AvailablePoints);
+  }
+
   // ── Reservation, delivery and release ──────────────────────────────────────────────────────
 
   [Fact]
@@ -694,6 +754,9 @@ public sealed class LoyaltyRedemptionServiceTests : IDisposable
       Assert.Equal(debt.OutstandingPoints, own.Sum(movement => LoyaltyMovement.DebtSign(movement.Type) * movement.Points));
     }
   }
+
+  private async Task<CustomerListItem> ListedAsync(Guid customerId)
+      => Assert.Single((await _customers.SearchAsync(null)).Items, customer => customer.Id == customerId);
 
   private async Task<Guid> CreateLinkedCustomerAsync()
   {

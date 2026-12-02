@@ -56,16 +56,28 @@ internal sealed class CustomerManagementService : IAdminCustomersService
                 || (digits.Length >= 3 && customer.NormalizedPhone.Contains(digits)));
         }
 
+        // The points come in the page's own query (ADR-0014, lote R). Same rule as the wallet (LoyaltyLot.UsablePointsOn):
+        // free points of lots not expired today; reserved ones already left RemainingPoints and debt is not subtracted.
+        var today = LoyaltyWalletService.BogotaDate(_timeProvider.GetUtcNow().UtcDateTime);
         return await customers
             .AsNoTracking()
             .OrderBy(customer => customer.FullName)
             .ThenBy(customer => customer.Id)
+            .Select(customer => new
+            {
+                Customer = customer,
+                AvailablePoints = _dbContext.LoyaltyLots
+                    .Where(lot => lot.CustomerId == customer.Id && lot.ExpiresOn >= today)
+                    .Sum(lot => lot.RemainingPoints)
+            })
             .ToPagedResultAsync(
                 pageRequest,
                 async (results, ct) =>
                 {
-                    var users = await LoadUsersAsync(results.SelectMany(LinkUserIds), ct);
-                    return (IReadOnlyList<CustomerListItem>)results.Select(customer => MapListItem(customer, users)).ToArray();
+                    var users = await LoadUsersAsync(results.SelectMany(row => LinkUserIds(row.Customer)), ct);
+                    return (IReadOnlyList<CustomerListItem>)results
+                        .Select(row => MapListItem(row.Customer, users, row.AvailablePoints))
+                        .ToArray();
                 },
                 cancellationToken);
     }
@@ -582,10 +594,9 @@ internal sealed class CustomerManagementService : IAdminCustomersService
         }
 
         var users = await LoadUsersAsync(LinkUserIds(target).Concat(LinkUserIds(source)), cancellationToken);
-        var sourceItem = MapListItem(source, users);
-
         // Points (ADR-0013 D7). A pending redemption (requested or approved) in either profile blocks the merge (D5).
         var (loyalty, walletFingerprint) = await _wallet.BuildMergePreviewAsync(source.Id, target.Id, cancellationToken);
+        var sourceItem = MapListItem(source, users, loyalty.SourceAvailablePoints);
         var (sourcePending, targetPending, redemptionsFingerprint) = await new LoyaltyRedemptionService(_dbContext, _timeProvider)
             .PendingForMergeAsync(source.Id, target.Id, cancellationToken);
         if (sourcePending > 0)
@@ -619,7 +630,7 @@ internal sealed class CustomerManagementService : IAdminCustomersService
             redemptionsFingerprint);
 
         return new CustomerMergePreview(
-            MapListItem(target, users),
+            MapListItem(target, users, loyalty.TargetAvailablePoints),
             sourceItem,
             blockingReasons.Count == 0,
             blockingReasons,
@@ -799,8 +810,15 @@ internal sealed class CustomerManagementService : IAdminCustomersService
         }
     }
 
-    private static CustomerListItem MapListItem(CustomerProfile customer, IReadOnlyDictionary<Guid, User> users)
-        => new(customer.Id, customer.FullName, customer.Phone, customer.Email, MapLinkedAccount(customer, users), customer.CreatedAt);
+    private static CustomerListItem MapListItem(CustomerProfile customer, IReadOnlyDictionary<Guid, User> users, int availablePoints)
+        => new(
+            customer.Id,
+            customer.FullName,
+            customer.Phone,
+            customer.Email,
+            MapLinkedAccount(customer, users),
+            customer.CreatedAt,
+            customer.IsMerged ? null : availablePoints);
 
     private static CustomerLinkedAccountView? MapLinkedAccount(CustomerProfile customer, IReadOnlyDictionary<Guid, User> users)
     {

@@ -8,13 +8,18 @@ public sealed record CustomerLinkedAccountView(
     DateTime LinkedAt,
     string? LinkedByName);
 
+/// <param name="AvailablePoints">
+/// The available points of the profile's wallet (free points of lots not expired, as LoyaltyWalletView): 0 without a
+/// wallet, null for a profile merged into another, whose points moved to the kept one (ADR-0014, lote R).
+/// </param>
 public sealed record CustomerListItem(
     Guid Id,
     string FullName,
     string Phone,
     string Email,
     CustomerLinkedAccountView? LinkedAccount,
-    DateTime CreatedAt);
+    DateTime CreatedAt,
+    int? AvailablePoints);
 
 public sealed record CustomerEventView(
     Guid Id,

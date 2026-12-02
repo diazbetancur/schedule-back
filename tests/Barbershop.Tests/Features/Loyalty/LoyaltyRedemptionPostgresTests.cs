@@ -46,6 +46,42 @@ public sealed class LoyaltyRedemptionPostgresTests
   public LoyaltyRedemptionPostgresTests(PostgresContainerFixture postgres) => _postgres = postgres;
 
   [Fact]
+  public async Task APageOfTheCustomerList_ReadsThePointsOfEveryCustomer_InTheSameSingleQuery()
+  {
+    if (!_postgres.IsAvailable) return; // Only with PostgresContainerFixture.AllowSkipVariable set on purpose.
+    var seed = await SeedAsync(lotPoints: 50);
+    await RequestAsync(seed, (await CreateRewardAsync(seed, cost: 30)).Id);
+    await using (var context = CreateContext(null))
+    {
+      var now = _clock.GetUtcNow().UtcDateTime;
+      var today = DateOnly.FromDateTime(BogotaClock.ToLocal(now));
+      for (var index = 1; index <= 3; index++)
+      {
+        var customer = new CustomerProfile($"Zoe {index}", $"301000000{index}", $"zoe{index}@example.com", seed.AdminId, now);
+        context.Customers.Add(customer);
+        context.LoyaltyLots.Add(LoyaltyLot.Accrue(customer.Id, LoyaltySourceType.Adjustment, Guid.NewGuid(), 1000 * index, now, today, 365));
+        context.LoyaltyLots.Add(LoyaltyLot.Accrue(customer.Id, LoyaltySourceType.Adjustment, Guid.NewGuid(), index, now, today, 365));
+        // Expired yesterday.
+        context.LoyaltyLots.Add(LoyaltyLot.Accrue(customer.Id, LoyaltySourceType.Adjustment, Guid.NewGuid(), 500, now, today.AddDays(-10), 10));
+      }
+
+      await context.SaveChangesAsync();
+    }
+
+    var recorder = new CommandRecorder();
+    await using var listing = CreateContext(recorder);
+    var page = await Svc(listing).Customers.SearchAsync(null, 1, 25);
+
+    Assert.Equal(
+        new (string, int?)[] { ("Carla Cliente", 20), ("Carla Duplicada", 0), ("Zoe 1", 1001), ("Zoe 2", 2002), ("Zoe 3", 3003) },
+        page.Items.Select(customer => (customer.FullName, customer.AvailablePoints)));
+    var withPoints = Assert.Single(recorder.Commands, command => command.Contains("loyalty_lots", StringComparison.Ordinal));
+    Assert.Contains("LIMIT", withPoints, StringComparison.Ordinal);
+    // Count, page (with the points) and linked accounts: the same three commands whatever the page size.
+    Assert.Equal(3, recorder.Commands.Count);
+  }
+
+  [Fact]
   public async Task ReservingPartOfALot_ExpiringTheRest_ThenCancelling_ExpiresTheReleasedPointsWithoutFailing()
   {
     if (!_postgres.IsAvailable) return; // Only with PostgresContainerFixture.AllowSkipVariable set on purpose.
@@ -412,6 +448,18 @@ public sealed class LoyaltyRedemptionPostgresTests
     public void Advance(TimeSpan by) => _utcNow += by;
 
     public override DateTimeOffset GetUtcNow() => _utcNow;
+  }
+
+  private sealed class CommandRecorder : DbCommandInterceptor
+  {
+    public List<string> Commands { get; } = [];
+
+    public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+        DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+    {
+      Commands.Add(command.CommandText);
+      return ValueTask.FromResult(result);
+    }
   }
 
   /// <summary>Holds the first FOR UPDATE command containing the marker, with its locks taken, until released.</summary>
